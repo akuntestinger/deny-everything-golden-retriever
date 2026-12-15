@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deny Everything: The Golden Retriever Sofa Cushion Contest.
 
-A flat editorial cartoon drawn entirely in code with PIL. A golden
+A flat editorial cartoon drawn entirely in code. A golden
 retriever sits enthroned, chest puffed and chin up, on the exploded
 fluff of a sofa cushion -- crooked fluff crown, one clump stuck to its
 nose, half-lidded side-eye, smug closed smirk -- pretending absolutely
@@ -9,20 +9,22 @@ nothing happened. The two torn halves of the mustard-striped cushion
 have burst out to either side of the sofa; stuffing drifts through the
 air and litters the floor. No text: the denial is all in the face.
 
-Deterministic (fixed seed). Drawn at 4096x4096 and downscaled to a
-1024x1024 PNG written to /output/entry.png. Pass an explicit output
-path as argv[1] (or set $OUTPUT_PATH); if /output is not writable the
-image falls back to ./entry.png. Only dependency: Pillow.
+Deterministic (fixed seed). Drawn at 2048x2048 by a small pure-stdlib
+rasterizer (scanline polygon/ellipse fills, thick strokes) and
+box-downscaled to a 1024x1024 PNG written to /output/entry.png. Pass
+an explicit output path as argv[1] (or set $OUTPUT_PATH); if /output
+is not writable the image falls back to ./entry.png. No dependencies
+beyond the Python standard library.
 """
 
 import math
 import os
 import random
+import struct
 import sys
+import zlib
 
-from PIL import Image, ImageDraw
-
-SS = 4          # supersampling factor; coordinates are in 1024-space
+SS = 2          # supersampling factor; coordinates are in 1024-space
 SIZE = 1024
 
 # Limited punchy palette: teal wall, rust sofa, mustard cushion,
@@ -52,8 +54,205 @@ WHITE = (255, 255, 255)
 METAL = (126, 126, 134)
 
 rng = random.Random(20261215)
-canvas = Image.new("RGB", (SIZE * SS, SIZE * SS), WALL)
-pen = ImageDraw.Draw(canvas, "RGBA")
+# ------------------------------------------------- pure-stdlib rasterizer
+# The grading sandbox runs a bare python3.13 (no Pillow), so the entry
+# carries its own tiny renderer: an RGB bytearray canvas, scanline
+# polygon fills with an active-edge table, ellipse row spans, thick
+# strokes as segment quads plus joint discs, an optional clip polygon
+# (for the cushion stripes), box downscale and a zlib PNG encoder.
+class Canvas:
+    def __init__(self, size, colour):
+        self.w = self.h = size
+        self.buf = bytearray(bytes(colour) * (size * size))
+        self.clip = None            # row -> [(x0, x1), ...] spans
+        self._patterns = {}
+
+    def _pattern(self, colour, n):
+        pat = self._patterns.get(colour)
+        if pat is None or len(pat) < n * 3:
+            pat = bytes(colour) * max(n, 1024)
+            self._patterns[colour] = pat
+        return pat
+
+    def span(self, y, x0, x1, colour):
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(math.ceil(x0)))
+        x1 = min(self.w, int(math.floor(x1)))
+        if x1 <= x0:
+            return
+        if self.clip is not None:
+            for cx0, cx1 in self.clip.get(y, ()):
+                a = max(x0, int(math.ceil(cx0)))
+                b = min(x1, int(math.floor(cx1)))
+                if b > a:
+                    self._raw_span(y, a, b, colour)
+            return
+        self._raw_span(y, x0, x1, colour)
+
+    def _raw_span(self, y, x0, x1, colour):
+        start = (y * self.w + x0) * 3
+        self.buf[start:start + (x1 - x0) * 3] = \
+            self._pattern(colour, x1 - x0)[:(x1 - x0) * 3]
+
+    def polygon_spans(self, points):
+        """Scanline spans {row: [(x0, x1), ...]} for a polygon."""
+        edges = []
+        n = len(points)
+        for i in range(n):
+            x0, y0 = points[i]
+            x1, y1 = points[(i + 1) % n]
+            if y0 == y1:
+                continue
+            if y0 > y1:
+                x0, y0, x1, y1 = x1, y1, x0, y0
+            edges.append((y0, y1, x0, (x1 - x0) / (y1 - y0)))
+        if not edges:
+            return {}
+        edges.sort()
+        spans = {}
+        active = []                 # [y1, x_at_row, dx_per_row]
+        ei = 0
+        y = max(0, int(math.floor(edges[0][0])))
+        y_end = min(self.h, int(math.ceil(max(e[1] for e in edges))))
+        while y < y_end:
+            yc = y + 0.5
+            while ei < len(edges) and edges[ei][0] <= yc:
+                y0, y1, x0, dx = edges[ei]
+                active.append([y1, x0 + dx * (yc - y0), dx])
+                ei += 1
+            active = [a for a in active if a[0] > yc]
+            if len(active) >= 2:
+                xs = sorted(a[1] for a in active)
+                row = [(xs[i], xs[i + 1])
+                       for i in range(0, len(xs) - 1, 2)]
+                if row:
+                    spans[y] = row
+            for a in active:
+                a[1] += a[2]
+            y += 1
+        return spans
+
+    def fill_polygon(self, points, colour):
+        for y, row in self.polygon_spans(points).items():
+            for x0, x1 in row:
+                self.span(y, x0, x1, colour)
+
+    def fill_ellipse(self, box, colour):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        for y in range(max(0, int(y0)), min(self.h, int(math.ceil(y1)))):
+            t = (y + 0.5 - cy) / ry
+            if -1 < t < 1:
+                dx = rx * math.sqrt(1 - t * t)
+                self.span(y, cx - dx, cx + dx, colour)
+
+    def fill_rect(self, box, colour):
+        x0, y0, x1, y1 = box
+        for y in range(max(0, int(y0)), min(self.h, int(math.ceil(y1)))):
+            self.span(y, x0, x1, colour)
+
+    def stroke_polyline(self, points, colour, width):
+        r = width / 2
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            dx, dy = bx - ax, by - ay
+            length = math.hypot(dx, dy)
+            if length == 0:
+                continue
+            nx, ny = -dy / length * r, dx / length * r
+            self.fill_polygon([(ax + nx, ay + ny), (bx + nx, by + ny),
+                               (bx - nx, by - ny), (ax - nx, ay - ny)],
+                              colour)
+        for x, y in points:         # round joints and caps
+            self.fill_ellipse([x - r, y - r, x + r, y + r], colour)
+
+    def set_clip(self, points):
+        self.clip = self.polygon_spans(points)
+
+    def clear_clip(self):
+        self.clip = None
+
+    def png_bytes(self, out_size):
+        """Box-downscale to out_size x out_size and encode as PNG."""
+        f = self.w // out_size
+        raw = bytearray()
+        if f == 1:
+            stride = self.w * 3
+            for y in range(self.h):
+                raw.append(0)
+                raw += self.buf[y * stride:(y + 1) * stride]
+        else:
+            w3 = self.w * 3
+            for oy in range(out_size):
+                raw.append(0)
+                rows = [self.buf[(oy * f + k) * w3:(oy * f + k + 1) * w3]
+                        for k in range(f)]
+                for ox in range(out_size):
+                    base = ox * f * 3
+                    for ch in range(3):
+                        total = 0
+                        for row in rows:
+                            for k in range(f):
+                                total += row[base + k * 3 + ch]
+                        raw.append(total // (f * f))
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I",
+                                  zlib.crc32(tag + data) & 0xffffffff))
+        ihdr = struct.pack(">IIBBBBB", out_size, out_size, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                + chunk(b"IEND", b""))
+
+
+class Pen:
+    """The handful of drawing verbs the cartoon uses."""
+    def __init__(self, canvas):
+        self.c = canvas
+
+    def polygon(self, points, fill=None):
+        if fill is not None:
+            self.c.fill_polygon(points, fill)
+
+    def line(self, points, fill=None, width=1, joint=None):
+        if fill is not None and len(points) >= 2:
+            self.c.stroke_polyline(points, fill, width)
+
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        if fill is not None:
+            self.c.fill_ellipse(box, fill)
+        if outline is not None:
+            x0, y0, x1, y1 = box
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+            ring = [(cx + rx * math.cos(t), cy + ry * math.sin(t))
+                    for t in (i * math.tau / 72 for i in range(73))]
+            self.c.stroke_polyline(ring, outline, width)
+
+    def rounded_rectangle(self, box, radius=0, fill=None, outline=None,
+                          width=1):
+        x0, y0, x1, y1 = box
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        pts = []
+        for cx, cy, start in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                              (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+            for i in range(13):
+                a = math.radians(start + i * 90 / 12)
+                pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        if fill is not None:
+            self.c.fill_polygon(pts, fill)
+        if outline is not None:
+            self.c.stroke_polyline(pts + [pts[0]], outline, width)
+
+    def rectangle(self, box, fill=None):
+        if fill is not None:
+            self.c.fill_rect(box, fill)
+
+
+canvas = Canvas(SIZE * SS, WALL)
+pen = Pen(canvas)
 
 
 # ---------------------------------------------------------------- helpers
@@ -260,20 +459,18 @@ def cushion_half(side, top_y, reach):
     blob(seam_curve + lining_tear, LINING, width=6, curved=False)
 
     # Mustard shell with diagonal cream stripes, clipped to the shape.
-    mask = Image.new("L", (SIZE * SS, SIZE * SS), 0)
-    ImageDraw.Draw(mask).polygon(scaled(shell), fill=255)
-    fabric = Image.new("RGB", (SIZE * SS, SIZE * SS), CUSHION)
-    brush = ImageDraw.Draw(fabric)
-    brush.rectangle([0, (top_y + 188) * SS, SIZE * SS, SIZE * SS],
-                    fill=CUSHION_DARK)
+    canvas.set_clip(scaled(shell))
+    pen.rectangle([0, 0, SIZE * SS, SIZE * SS], fill=CUSHION)
+    pen.rectangle([0, (top_y + 188) * SS, SIZE * SS, SIZE * SS],
+                  fill=CUSHION_DARK)
     for k in range(-9, 10):
         x0 = 512 + side * 258 + k * 52
-        brush.line([(x0 - 130) * SS, 470 * SS, (x0 + 130) * SS, 920 * SS],
-                   fill=STRIPE, width=int(17 * SS))
-        brush.line([(x0 - 130) * SS, (top_y + 188) * SS,
-                    (x0 - 130 + (920 - top_y - 188) * 260 / 450) * SS,
-                    920 * SS], fill=(224, 196, 152), width=int(17 * SS))
-    canvas.paste(fabric, (0, 0), mask)
+        pen.line([((x0 - 130) * SS, 470 * SS), ((x0 + 130) * SS, 920 * SS)],
+                 fill=STRIPE, width=int(17 * SS))
+        pen.line([((x0 - 130) * SS, (top_y + 188) * SS),
+                  ((x0 - 130 + (920 - top_y - 188) * 260 / 450) * SS,
+                   920 * SS)], fill=(224, 196, 152), width=int(17 * SS))
+    canvas.clear_clip()
     pen.line(scaled(shell + [shell[0]]), fill=INK, width=int(7 * SS),
              joint="curve")
     # Ink the lining's torn edge too, so the pale band reads as a layer.
@@ -456,7 +653,7 @@ stroke([(132, 950), (180, 990)], STRIPE, 10, curved=False)
 stroke([(168, 940), (208, 976)], STRIPE, 10, curved=False)
 
 # ------------------------------------------------------------------ output
-entry = canvas.resize((SIZE, SIZE), Image.LANCZOS)
+entry_png = canvas.png_bytes(SIZE)
 
 
 def main():
@@ -464,10 +661,12 @@ def main():
         "OUTPUT_PATH", "/output/entry.png")
     try:
         os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-        entry.save(target, "PNG", optimize=True)
+        with open(target, "wb") as fh:
+            fh.write(entry_png)
     except OSError:
         target = os.path.join(os.getcwd(), "entry.png")
-        entry.save(target, "PNG", optimize=True)
+        with open(target, "wb") as fh:
+            fh.write(entry_png)
     print("wrote %s (%d bytes)" % (target, os.path.getsize(target)))
 
 
